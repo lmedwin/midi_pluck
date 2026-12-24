@@ -118,7 +118,11 @@ A Digilent Pmod AMP2 in the top row of JA is what this board uses, with the filt
 
 ## nollama\_top.v
 
-The module has one clock domain. `reset_btn` passes through a two-flop reset synchronizer (`rst_sync`): pressing BTN0 asserts reset at once, and releasing it ends reset on a clock edge two cycles later, so every flop leaves reset on the same cycle. The key rows also pass through two flops (`row_s1`, `row_s2`) before any key logic sees them, and the XDC sets false paths from `reset_btn`, `row` and `wave_btn`. All three synchronizers (`rst_sync`, `row_s1`/`row_s2` and `btn_sync`) carry `ASYNC_REG`, so Vivado places each pair of flops together, and `report_cdc` lists them as safe. Its timing constants all derive from the `CLK_HZ` parameter, so a clock change needs only that parameter and the XDC period.
+The module has one clock domain. `reset_btn` passes through a two-flop reset synchronizer (`rst_sync`): pressing BTN0 asserts reset at once, and releasing it ends reset on a clock edge two cycles later, so every flop leaves reset on the same cycle. The key rows also pass through two flops (`row_s1`, `row_s2`) before any key logic sees them, and the XDC sets false paths from `reset_btn`, `row` and `wave_btn`. All three synchronizers (`rst_sync`, `row_s1`/`row_s2` and `btn_sync`) carry `ASYNC_REG`, so Vivado places each pair of flops together, and `report_cdc` lists them as safe.
+
+![Each row bit passes through row_s1 and row_s2 before the key logic; the ILA taps the raw pins](images/row_synchronizer.jpg)
+
+Each of the 8 row bits takes the path above. The first flop, `row_s1`, catches the pin on a clock edge and may go metastable when the pin changes close to that edge; it has a whole 10 ns clock period to settle before `row_s2` takes its value. Everything that decides key state reads `row_s2`, so all the key flops see the same, settled value. A row change reaches `row_s2` 1 to 2 clocks after it happens, far less than the 3,200 clocks between reads. Only the `dbg_row` ILA probe still taps the raw pins. Its timing constants all derive from the `CLK_HZ` parameter, so a clock change needs only that parameter and the XDC period.
 
 | Constant | Formula | At 100 MHz | Sets |
 | --- | --- | --- | --- |
@@ -568,12 +572,17 @@ Neither script needs extra flags. `--program N` picks a General MIDI instrument 
 | `midi_pluck.srcs/sources_1/imports/Downloads/nollama_top.v` | Active top-level Verilog |
 | `midi_pluck.srcs/sources_1/new/synth_engine.v` | On-board synth |
 | `midi_pluck.srcs/constrs_1/imports/Downloads/nollama_top.xdc` | Active constraints |
-| `midi_pluck.srcs/sim_1/new/tb_synth_engine.v` | Synth testbench, not added to the project |
-| `midi_pluck.runs/impl_1/` | Bitstream, probes file and reports |
+| `midi_pluck.srcs/sim_1/new/tb_synth_engine.v` | Synth testbench, self-checking, not added to the project |
+| `midi_pluck.runs/impl_1/` | Bitstream, probes file and reports; `*_asyncreg.rpt` are the timing, utilization and CDC reports of the current bitstream |
+| `midi_pluck.mcs`, `midi_pluck.prm` | Flash image of the current bitstream, written to the board on 2026-12-24 (not in git) |
+| `nollama_top.mcs`, `nollama_top.prm` | Previous flash image (2026-11-18), kept to roll back (not in git) |
+| `velocity_curve.py` | Generates and checks the velocity table in `nollama_top.v` |
+| `midi_pluck.srcs/sim_1/new/tb_nollama_top.v` | Top-level testbench, self-checking |
+| `docs/images/` | Diagrams: signal flow, row synchronizer, key state machine, ADSR envelopes |
 | `midi_monitor.py`, `midi_synth.py` | PC software |
 | `pluck_tables.py` | Pluck tables for `synth_engine.v` and a bit-exact model of the pluck voice; writes demo WAVs |
 | `pluck_demo.wav` | 18-second pluck demo from the model |
-| `midi_pluck.srcs/sim_1/new/tb_pluck.v` | Pluck testbench, not added to the project |
+| `midi_pluck.srcs/sim_1/new/tb_pluck.v` | Pluck testbench, not added to the project; check its output with `pluck_tables.py compare` |
 | `backup_before_heartbeat/` | Version with the 2026-11-10 wiring, before the heartbeat LED |
 | `backup_before_mmcm/` | Version before the MMCM work |
 | `backup_mmcm_100mhz/` | 100 MHz MMCM version and its testbench |
