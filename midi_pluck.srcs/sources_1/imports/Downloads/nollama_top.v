@@ -679,7 +679,7 @@ module nollama_top #(
     // =========================================================================
     (* mark_debug = "true" *) wire [3:0] dbg_cola              = cola;
     (* mark_debug = "true" *) wire [3:0] dbg_colb              = colb;
-    (* mark_debug = "true" *) wire [7:0] dbg_row               = row;
+    (* mark_debug = "true" *) wire [7:0] dbg_row               = row_s2;   // synchronized rows (2 clocks behind the pins)
     (* mark_debug = "true" *) wire [7:0] dbg_top_sample        = top_sample;
     (* mark_debug = "true" *) wire [2:0] dbg_scan_phase        = scan_phase;
     (* mark_debug = "true" *) wire [1:0] dbg_active_col        = active_col;

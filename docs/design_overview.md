@@ -33,7 +33,7 @@ All 25 keys play through the PC synth since the column leads were rewired on 202
 | PC monitor and synth | Working | All notes play with no extra flags, louder for harder strikes |
 | On-board synth | Working | Heard through the Pmod AMP2's audio jack on the 2026-12-24 build; an ILA capture of A2 measured 110.0 Hz with the expected attack and decay |
 | ILA | Working at 100 MHz | Arms, triggers and uploads 8,192 samples on the 2026-11-10 build |
-| Timing | Met at 100 MHz | 2026-12-24 build, with the ILA: worst setup slack 0.170 ns (inside the ILA's trigger logic) and 0.634 ns in the design's own logic; worst hold slack 0.024 ns. Reset recovery 0.634 ns, removal 1.892 ns. Reports: `midi_pluck.runs/impl_1/*_asyncreg.rpt` |
+| Timing | Met at 100 MHz | 2026-12-24 build (in flash), with the ILA: worst setup slack 0.177 ns (inside the ILA's trigger logic) and 0.362 ns in the design's own logic; worst hold slack 0.020 ns. Reset recovery 0.362 ns, removal 1.673 ns. Reports: `midi_pluck.runs/impl_1/*_asyncreg.rpt` |
 
 ## How to play it
 
@@ -120,9 +120,9 @@ A Digilent Pmod AMP2 in the top row of JA is what this board uses, with the filt
 
 The module has one clock domain. `reset_btn` passes through a two-flop reset synchronizer (`rst_sync`): pressing BTN0 asserts reset at once, and releasing it ends reset on a clock edge two cycles later, so every flop leaves reset on the same cycle. The key rows also pass through two flops (`row_s1`, `row_s2`) before any key logic sees them, and the XDC sets false paths from `reset_btn`, `row` and `wave_btn`. All three synchronizers (`rst_sync`, `row_s1`/`row_s2` and `btn_sync`) carry `ASYNC_REG`, so Vivado places each pair of flops together, and `report_cdc` lists them as safe.
 
-![Each row bit passes through row_s1 and row_s2 before the key logic; the ILA taps the raw pins](images/row_synchronizer.jpg)
+![Each row bit passes through row_s1 and row_s2 before the key logic and the ILA](images/row_synchronizer.jpg)
 
-Each of the 8 row bits takes the path above. The first flop, `row_s1`, catches the pin on a clock edge and may go metastable when the pin changes close to that edge; it has a whole 10 ns clock period to settle before `row_s2` takes its value. Everything that decides key state reads `row_s2`, so all the key flops see the same, settled value. A row change reaches `row_s2` 1 to 2 clocks after it happens, far less than the 3,200 clocks between reads. Only the `dbg_row` ILA probe still taps the raw pins. Its timing constants all derive from the `CLK_HZ` parameter, so a clock change needs only that parameter and the XDC period.
+Each of the 8 row bits takes the path above. The first flop, `row_s1`, catches the pin on a clock edge and may go metastable when the pin changes close to that edge; it has a whole 10 ns clock period to settle before `row_s2` takes its value. Everything that decides key state reads `row_s2`, so all the key flops see the same, settled value. A row change reaches `row_s2` 1 to 2 clocks after it happens, far less than the 3,200 clocks between reads. The `dbg_row` ILA probe reads `row_s2` too, so captures show exactly what the key logic sees, 2 clocks behind the pins. Its timing constants all derive from the `CLK_HZ` parameter, so a clock change needs only that parameter and the XDC period.
 
 | Constant | Formula | At 100 MHz | Sets |
 | --- | --- | --- | --- |
@@ -423,7 +423,7 @@ The ILA always runs on the free-running clock, because decimating or gating that
 
 Keep the JTAG frequency at or below about 4.8 MHz, because the debug hub clock must be at least 2.5 times the JTAG rate.
 
-The ILA shows signals inside the FPGA, so `dbg_cola` and `dbg_colb` show what the logic drives, not what reaches the keyboard. `dbg_row` does reflect the real input pins, which makes it useful for checking whether a contact is getting through.
+The ILA shows signals inside the FPGA, so `dbg_cola` and `dbg_colb` show what the logic drives, not what reaches the keyboard. `dbg_row` shows the rows after the two-flop synchronizer (`row_s2`), only 2 clocks (20 ns) behind the pins, which makes it useful for checking whether a contact is getting through.
 
 ### Listening to an ILA audio capture
 
@@ -526,7 +526,7 @@ Neither script needs extra flags. `--program N` picks a General MIDI instrument 
 | `midi_pluck.srcs/constrs_1/imports/Downloads/nollama_top.xdc` | Active constraints |
 | `midi_pluck.srcs/sim_1/new/tb_synth_engine.v` | Synth testbench, self-checking, not added to the project |
 | `midi_pluck.runs/impl_1/` | Bitstream, probes file and reports; `*_asyncreg.rpt` are the timing, utilization and CDC reports of the current bitstream |
-| `midi_pluck.mcs`, `midi_pluck.prm` | Flash image of the current bitstream, written to the board on 2026-12-24 (not in git) |
+| `midi_pluck.mcs`, `midi_pluck.prm` | Flash image of the current bitstream (with `dbg_row` on `row_s2`), written to the board on 2026-12-24 (not in git) |
 | `nollama_top.mcs`, `nollama_top.prm` | Previous flash image (2026-11-18), kept to roll back (not in git) |
 | `velocity_curve.py` | Generates and checks the velocity table in `nollama_top.v` |
 | `midi_pluck.srcs/sim_1/new/tb_nollama_top.v` | Top-level testbench, self-checking |
@@ -546,7 +546,6 @@ The wiring and clock problems are fixed, and the on-board synth has been heard t
 
 | Issue | Evidence | Next step |
 | --- | --- | --- |
-| `dbg_row` reads the raw pins | `report_cdc` lists 40 critical endpoints, all from `row` into the ILA, because the probe samples the pins before the synchronizer. It only affects ILA captures (one sample may show a row bit a clock early or late), never the key logic | Leave it, or probe `row_s2` for a clean report (2 clocks behind the pins) |
 | Pmod AMP2 gain level unconfirmed | `amp_gain` is tied to 0, but which level gives the lower gain wasn't checked | Read the AMP2 manual before using one |
 
 ### The clock is 100 MHz
@@ -557,6 +556,7 @@ L17 runs at 100 MHz, measured on 2026-11-10 with the heartbeat LED. `CLK_HZ = 10
 
 | Date | Event | Result |
 | --- | --- | --- |
+| 2026-12-24 | `dbg_row` probe moved to the synchronized rows (`row_s2`); rebuilt and written to the flash (`midi_pluck.mcs`) | `report_cdc` now lists only safe synchronizers (the 40 critical `row` → ILA endpoints are gone); no critical warnings; timing met (0.177 ns slack, on an ILA path); tb\_nollama\_top passes. Flash erase, program and verify passed; rebooted from flash with DONE high |
 | 2026-12-24 | Code-review build written to the configuration flash (`midi_pluck.mcs`); the previous image is kept as `nollama_top.mcs` | Erase, program and verify passed; the FPGA rebooted from flash with DONE high. The build raises no Common 17-55 warning, and the implemented debug hub reads 100 MHz. On-board audio from this bitstream (`midi_pluck.runs/impl_1/nollama_top.bit`) heard through the Pmod AMP2 |
 | 2026-12-24 | Code-review fixes: reset and row synchronizers with XDC false paths, registered column outputs, Note On/Off kept in order through a FIFO backlog, top-contact bounce no longer restarts the velocity timer, BTN0 silences the synth voices, debug hub set to 100 MHz, `SYNTH_DIV` constant; self-checking tb\_synth, stronger tb\_nollama\_top, `pluck_tables.py compare`, curve checks in `velocity_curve.py`, MIDI parser handles running status, real-time and SysEx | xsim: tb\_nollama\_top (55 checks) and tb\_synth pass, tb\_pluck matches the model on all 14,000 samples and ADSR samples are unchanged. `ASYNC_REG` added to the synchronizers after a CDC report. Synthesized and implemented: no critical warnings, timing met (0.170 ns slack, on an ILA path). Bitstream in `midi_pluck.runs/impl_1`, written to flash (row above) |
 | 2026-11-13 | Pluck bitstream written to the configuration flash (`nollama_top.bin`, Micron N25Q032A) | Erase, program and verify passed; the FPGA rebooted from flash with DONE high and the ILA core present |
