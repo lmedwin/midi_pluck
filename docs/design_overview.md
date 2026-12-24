@@ -6,7 +6,7 @@ Nov 13, 2026 · @Larry Medwin and Claude
 
 This design turns a 25-key Roland K-25M keybed into a MIDI source and a stand-alone synthesizer, running on a Digilent Cmod A7-35T (xc7a35tcpg236-1). It scans the key matrix, measures how fast each key is struck, and sends Note On and Note Off messages over the board's USB-UART. On the PC, `midi_synth.py` plays those messages through FluidSynth. The FPGA can also play the notes itself: `synth_engine.v` sends audio out on Pmod pin JA1 to an RC filter or a Pmod AMP2.
 
-The design is two Verilog modules, `nollama_top.v` and `synth_engine.v`, and one constraints file, `nollama_top.xdc`, built in Vivado 2025.2. All 25 keys play through the PC synth. The board clock turned out to be 100 MHz, and the design now uses it. The on-board synth runs on the board: an oscilloscope on the Pmod AMP2's audio jack shows all four waveforms.
+The design is two Verilog modules, `nollama_top.v` and `synth_engine.v`, and one constraints file, `nollama_top.xdc`, built in Vivado 2025.2. All 25 keys play through the PC synth. The board clock turned out to be 100 MHz, and the design now uses it. The on-board synth runs on the board and has been heard through the Pmod AMP2's audio jack, where an oscilloscope also shows all four waveforms.
 
 | Item | Value |
 | --- | --- |
@@ -31,7 +31,7 @@ All 25 keys play through the PC synth since the column leads were rewired on 202
 | MIDI serial link | Working | The 100 MHz build sends 31,250 baud; midi\_monitor.py read Note On and Note Off with no flags on 2026-11-10 |
 | Velocity | Working | Confirmed on 2026-11-10: harder strikes play louder through midi\_synth.py. Since 2026-11-11 a logarithmic curve spreads the range from 2 ms to 400 ms, and slow presses play softer as expected (confirmed 2026-11-11) |
 | PC monitor and synth | Working | All notes play with no extra flags, louder for harder strikes |
-| On-board synth | Passes simulation | Runs on the board: an ILA capture of A2 measured 110.0 Hz with the expected attack and decay. Was heard. |
+| On-board synth | Working | Heard through the Pmod AMP2's audio jack on the 2026-12-24 build; an ILA capture of A2 measured 110.0 Hz with the expected attack and decay |
 | ILA | Working at 100 MHz | Arms, triggers and uploads 8,192 samples on the 2026-11-10 build |
 | Timing | Met at 100 MHz | 2026-12-24 build, with the ILA: worst setup slack 0.170 ns (inside the ILA's trigger logic) and 0.634 ns in the design's own logic; worst hold slack 0.024 ns. Reset recovery 0.634 ns, removal 1.892 ns. Reports: `midi_pluck.runs/impl_1/*_asyncreg.rpt` |
 
@@ -581,12 +581,10 @@ Neither script needs extra flags. `--program N` picks a General MIDI instrument 
 
 ## Known issues
 
-The wiring and clock problems are fixed. What remains is hearing the on-board synth through a filter, plus smaller mismatches in the source files.
+The wiring and clock problems are fixed, and the on-board synth has been heard through the Pmod AMP2. What remains is small.
 
 | Issue | Evidence | Next step |
 | --- | --- | --- |
-| On-board audio hasn't been heard | xsim and an on-board ILA capture confirm pitch and envelope; a scope on the Pmod AMP2's audio jack shows all four waveforms | Listen through headphones or an amplifier on the AMP2's jack |
-| Debug hub frequency may not take effect | The XDC's `C_CLK_INPUT_FREQ_HZ` line still raises Common 17-55, but the ILA works at 100 MHz anyway | Check it in the implemented design, or set it through the debug setup wizard |
 | `dbg_row` reads the raw pins | `report_cdc` lists 40 critical endpoints, all from `row` into the ILA, because the probe samples the pins before the synchronizer. It only affects ILA captures (one sample may show a row bit a clock early or late), never the key logic | Leave it, or probe `row_s2` for a clean report (2 clocks behind the pins) |
 | Pmod AMP2 gain level unconfirmed | `amp_gain` is tied to 0, but which level gives the lower gain wasn't checked | Read the AMP2 manual before using one |
 
@@ -598,7 +596,8 @@ L17 runs at 100 MHz, measured on 2026-11-10 with the heartbeat LED. `CLK_HZ = 10
 
 | Date | Event | Result |
 | --- | --- | --- |
-| 2026-12-24 | Code-review fixes: reset and row synchronizers with XDC false paths, registered column outputs, Note On/Off kept in order through a FIFO backlog, top-contact bounce no longer restarts the velocity timer, BTN0 silences the synth voices, debug hub set to 100 MHz, `SYNTH_DIV` constant; self-checking tb\_synth, stronger tb\_nollama\_top, `pluck_tables.py compare`, curve checks in `velocity_curve.py`, MIDI parser handles running status, real-time and SysEx | xsim: tb\_nollama\_top (55 checks) and tb\_synth pass, tb\_pluck matches the model on all 14,000 samples and ADSR samples are unchanged. `ASYNC_REG` added to the synchronizers after a CDC report. Synthesized and implemented: no critical warnings, timing met (0.170 ns slack, on an ILA path). Bitstream in `midi_pluck.runs/impl_1`; not yet run on the board |
+| 2026-12-24 | Code-review build written to the configuration flash (`midi_pluck.mcs`); the previous image is kept as `nollama_top.mcs` | Erase, program and verify passed; the FPGA rebooted from flash with DONE high. The build raises no Common 17-55 warning, and the implemented debug hub reads 100 MHz. On-board audio from this bitstream (`midi_pluck.runs/impl_1/nollama_top.bit`) heard through the Pmod AMP2 |
+| 2026-12-24 | Code-review fixes: reset and row synchronizers with XDC false paths, registered column outputs, Note On/Off kept in order through a FIFO backlog, top-contact bounce no longer restarts the velocity timer, BTN0 silences the synth voices, debug hub set to 100 MHz, `SYNTH_DIV` constant; self-checking tb\_synth, stronger tb\_nollama\_top, `pluck_tables.py compare`, curve checks in `velocity_curve.py`, MIDI parser handles running status, real-time and SysEx | xsim: tb\_nollama\_top (55 checks) and tb\_synth pass, tb\_pluck matches the model on all 14,000 samples and ADSR samples are unchanged. `ASYNC_REG` added to the synchronizers after a CDC report. Synthesized and implemented: no critical warnings, timing met (0.170 ns slack, on an ILA path). Bitstream in `midi_pluck.runs/impl_1`, written to flash (row above) |
 | 2026-11-13 | Pluck bitstream written to the configuration flash (`nollama_top.bin`, Micron N25Q032A) | Erase, program and verify passed; the FPGA rebooted from flash with DONE high and the ILA core present |
 | 2026-11-13 | Pluck waveform added: a Karplus-Strong plucked string as `wave_sel` 3, so BTN1 now cycles four waveforms; `pluck_tables.py` generates its tables and models it | xsim matches the model on all 14,000 samples; ADSR output and MIDI bytes unchanged. No new warnings; timing met (0.18 ns slack); board programmed. Not yet heard on the board |
 | 2026-11-11 | Remaining synthesis and constraint warnings fixed: synth sequencer split into a reset control block and a no-reset datapath, FIFO memory and UART packet bytes written from no-reset blocks, only the used bits of the envelope product kept, dbg\_hub clock setting moved after the hub is created | No 8-7137, 8-4767 or 8-3936 warnings and no critical warnings; voice tables and FIFO now in distributed RAM. synth\_engine output identical in xsim; a top-level testbench sends the same MIDI bytes as before. Timing met (0.17 ns slack); board programmed |
