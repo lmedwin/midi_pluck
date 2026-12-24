@@ -5,6 +5,8 @@
 // the MIDI bytes: Note On/Off with velocity, and Program Change from BTN1.
 // Expected velocities come from velocity_curve.py (2 ms -> 127, 400 ms -> 1),
 // allowing about +/-0.3 ms for where the strike falls in the scan cycle.
+// Also resets in the middle of a MIDI byte, and fills the MIDI FIFO to check
+// that a key released and struck again during the backlog keeps its order.
 module tb_nollama_top;
 
     localparam real BIT_NS = 32000.0;
@@ -44,7 +46,7 @@ module tb_nollama_top;
     end
 
     // UART receiver
-    reg [7:0] rx [0:255];
+    reg [7:0] rx [0:1023];
     integer   rx_n = 0, framing_errors = 0, i;
     reg [7:0] b;
     always @(negedge tx) if (tx === 1'b0 && dut.reset === 1'b0) begin
@@ -126,8 +128,21 @@ module tb_nollama_top;
     endtask
 
     realtime t0, t1;
-    integer  n;
+    integer  n, m, kk;
     reg      seen0, seen9, seen24;
+    reg      note_is_on [0:127];      // key state as the PC sees it, from the MIDI stream
+    reg      ok;
+
+    // Play received messages rx[rd..rx_n) into note_is_on (notes only)
+    task apply_msgs;
+        begin
+            while (rd + 2 < rx_n) begin
+                if (rx[rd] == 8'h90 && rx[rd+2] != 0) note_is_on[rx[rd+1]] = 1'b1;
+                else if (rx[rd] == 8'h80 || rx[rd] == 8'h90) note_is_on[rx[rd+1]] = 1'b0;
+                rd = rd + 3;
+            end
+        end
+    endtask
 
     initial begin
         $timeformat(-6, 1, " us", 10);
@@ -145,13 +160,18 @@ module tb_nollama_top;
         @(posedge colb[1]); t1 = $realtime;
         check(t1 - t0 > 31990 && t1 - t0 < 32010, "scan step is 32 us");
 
-        $display("--- Reset button");
-        press_wave;                     // move off saw so reset has something to undo
-        expect_prog(PROG_SQUARE, "Program Change square");
+        $display("--- Reset button, in the middle of a MIDI byte");
+        wbtn = 1'b1;                    // BTN1: move off saw and start a Program Change
+        @(negedge tx);                  // its start bit
+        #50000;                         // 50 us later: inside the status byte, line low
+        check(dut.wave_sel == 2'd1 && tx === 1'b0, "BTN1 selected square; byte being sent");
         btn = 1'b1;
         #1000;
-        check(dut.reset === 1'b1, "button asserts reset");
-        check(tx === 1'b1, "MIDI line idle during reset");
+        check(tx === 1'b1, "reset forces the MIDI line idle mid-byte");
+        check(dut.tx_state == 2'd0 && dut.fifo_count == 0, "reset empties the FIFO and UART");
+        wbtn = 1'b0;
+        #2e6;                           // receiver finishes the cut-off byte
+        rd = rx_n;                      // discard it
         btn = 1'b0;
         #2e6;
         check(dut.wave_sel == 2'd0, "reset returns waveform to saw");
@@ -206,6 +226,16 @@ module tb_nollama_top;
         expect_msg(8'h80, 8'h30, 0, 0, "bouncing release gives a Note Off");
         check(rx_n == rd, "no duplicate Note Off");
 
+        $display("--- Top-contact bounce during a press");
+        // The top contact opens for 200 us (at most one scan) 5 ms into a
+        // 20 ms press: velocity must still be timed from the first closure
+        top[14] = 1'b1; #5e6; top[14] = 1'b0; #200e3; top[14] = 1'b1;
+        #14.8e6;
+        bot[14] = 1'b1; #3e6;
+        expect_msg(8'h90, 8'h32, 71, 73, "Note On key 14, velocity for 20 ms, not 15");
+        release_key(14);
+        expect_msg(8'h80, 8'h32, 0, 0, "Note Off key 14");
+
         $display("--- Three-note chord");
         top[0] = 1'b1; top[9] = 1'b1; top[24] = 1'b1; #5e6;
         bot[0] = 1'b1; bot[9] = 1'b1; bot[24] = 1'b1; #5e6;
@@ -225,6 +255,14 @@ module tb_nollama_top;
         check(rx_n == rd, "no Note Off during 15 ms debounce");
         #10e6;
         check(rx_n == rd + 9, "three Note Offs after debounce");
+        seen0 = 0; seen9 = 0; seen24 = 0;
+        for (n = rd; n + 2 < rx_n; n = n + 3) begin
+            $display("        got %02x %02x %02x", rx[n], rx[n+1], rx[n+2]);
+            if (rx[n] == 8'h80 && rx[n+1] == 8'h24 && rx[n+2] == 0) seen0  = 1;
+            if (rx[n] == 8'h80 && rx[n+1] == 8'h2d && rx[n+2] == 0) seen9  = 1;
+            if (rx[n] == 8'h80 && rx[n+1] == 8'h3c && rx[n+2] == 0) seen24 = 1;
+        end
+        check(seen0 && seen9 && seen24, "chord Note Offs correct");
         rd = rx_n;
 
         $display("--- Waveform button (BTN1) sends Program Change");
@@ -248,6 +286,53 @@ module tb_nollama_top;
         check(dut.wave_sel == 2'd1, "holding BTN1 steps once");
         expect_prog(PROG_SQUARE, "Program Change square after long press");
         check(rx_n == rd, "only one Program Change for a long press");
+
+        $display("--- FIFO backlog: release and re-strike keeps Note Off before Note On");
+        rd = rx_n;
+        for (n = 0; n < 128; n = n + 1) note_is_on[n] = 1'b0;
+        // All 25 keys at once: 25 Note Ons, 9 more than the FIFO holds
+        for (n = 0; n < 25; n = n + 1) top[n] = 1'b1;
+        #1e6;
+        for (n = 0; n < 25; n = n + 1) bot[n] = 1'b1;
+        #16e6;                          // just past the 15 ms bottom-contact debounce
+        // Release keys 0-15 together: 16 Note Offs overfill the FIFO, and
+        // some wait in the pending flags, queued about 1 ms apart
+        for (n = 0; n < 16; n = n + 1) bot[n] = 1'b0;
+        #400e3;
+        for (n = 0; n < 16; n = n + 1) top[n] = 1'b0;
+        #600e3;
+        // q_scan is served next, so the key served last is the pending one
+        // furthest ahead of it
+        kk = -1;
+        for (n = 0; n < 25; n = n + 1)
+            if (dut.note_off_pending[(dut.q_scan + n) % 25]) kk = (dut.q_scan + n) % 25;
+        $display("        fifo_count %0d, q_scan %0d, Note Offs pending %b, re-striking key %0d",
+                 dut.fifo_count, dut.q_scan, dut.note_off_pending[24:0], kk);
+        check(kk >= 0 && dut.fifo_count == 16, "FIFO full with Note Offs waiting");
+        if (kk < 0) kk = 0;
+        // Strike that key again before its Note Off has been queued
+        top[kk] = 1'b1; #400e3; bot[kk] = 1'b1; #600e3;
+        check(dut.note_on_pending[kk] === 1'b1 && dut.note_off_pending[kk] === 1'b1,
+              "re-struck key has Note On and Off pending");
+        #40e6;                          // let the backlog drain
+        apply_msgs;
+        ok = 1;
+        for (n = 0; n < 16; n = n + 1) if (n != kk && note_is_on[36 + n]) ok = 0;
+        for (n = 16; n < 25; n = n + 1) if (!note_is_on[36 + n]) ok = 0;
+        check(ok, "PC sees keys 0-15 off, 16-24 on");
+        check(note_is_on[36 + kk], "re-strike arrives after its Note Off");
+        // Release everything; every note must end off
+        bot[kk] = 1'b0;
+        for (n = 16; n < 25; n = n + 1) bot[n] = 1'b0;
+        #400e3;
+        top[kk] = 1'b0;
+        for (n = 16; n < 25; n = n + 1) top[n] = 1'b0;
+        #20e6;
+        apply_msgs;
+        ok = 1;
+        for (n = 0; n < 128; n = n + 1) if (note_is_on[n]) ok = 0;
+        check(ok, "every note off after releasing all keys");
+        check(led === 1'b0, "all keys idle");
 
         check(framing_errors == 0, "no UART framing errors");
 

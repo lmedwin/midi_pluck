@@ -66,7 +66,7 @@ The constraints file is the authority:
 | `midi_pluck.srcs/sources_1/new/synth_engine.v` | 25-voice synthesizer, ADSR, pluck, sigma-delta output |
 | `midi_pluck.srcs/constrs_1/imports/Downloads/nollama_top.xdc` | Pins, clock, and flash configuration |
 | `midi_pluck.srcs/sim_1/new/tb_nollama_top.v` | Self-checking testbench for the top level |
-| `midi_pluck.srcs/sim_1/new/tb_synth_engine.v`, `tb_pluck.v` | Testbenches for the synthesizer |
+| `midi_pluck.srcs/sim_1/new/tb_synth_engine.v`, `tb_pluck.v` | Testbenches for the synthesizer (`tb_synth` self-checking; `tb_pluck` checked with `pluck_tables.py compare`) |
 | `midi_monitor.py` | Prints the MIDI messages arriving from the board |
 | `midi_synth.py` | Plays the board's MIDI through FluidSynth |
 | `velocity_curve.py` | Generates (and checks) the velocity table in `nollama_top.v` |
@@ -128,9 +128,15 @@ xsim tb_top -R
 ```
 
 `tb_nollama_top` strikes keys at different speeds, checks the MIDI bytes and velocities,
-and tests debouncing, chords, reset, and the BTN1 Program Change. It ends with
-`=== RESULT: PASS`. The synth testbenches (`tb_synth` in `tb_synth_engine.v`, and
-`tb_pluck`) are run the same way with `synth_engine.v`.
+and tests debouncing, contact bounce, chords, reset in the middle of a MIDI byte, a
+full MIDI FIFO, and the BTN1 Program Change. It ends with `=== RESULT: PASS`. The
+synth testbenches (`tb_synth` in `tb_synth_engine.v`, and `tb_pluck`) are run the same
+way with `synth_engine.v`. `tb_synth` is self-checking too. `tb_pluck` writes
+`pluck_sim.txt`; check it against the bit-exact model with:
+
+```bash
+python3 ../pluck_tables.py compare pluck_sim.txt   # from sim_run; exits 1 on a mismatch
+```
 
 ## Regenerating tables
 
@@ -138,9 +144,9 @@ If you change the clock, sample rate, or velocity curve, regenerate the tables r
 than editing them by hand:
 
 ```bash
-python3 velocity_curve.py --check      # does nollama_top.v match the curve?
+python3 velocity_curve.py --check      # does nollama_top.v match the curve? (and is it monotonic)
 python3 velocity_curve.py --write      # rewrite the table in nollama_top.v
-python3 pluck_tables.py verilog        # print the pluck tables for synth_engine.v
+python3 pluck_tables.py verilog        # print the pitch and pluck tables for synth_engine.v
 ```
 
 ## License

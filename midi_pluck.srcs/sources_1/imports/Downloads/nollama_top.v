@@ -9,8 +9,8 @@ module nollama_top #(
     input  wire        reset_btn,    // Active-High Reset (BTN0 on pin A18)
     
     // Matrix Physical Pins (Roland K-25M: 4 columns x 8 rows)
-    output reg  [3:0]  cola,         // Pins M3, J1, L1, M1 (Top / Break contacts)
-    output reg  [3:0]  colb,         // Pins L3, K2, L2, N3 (Bottom / Make contacts)
+    output reg  [3:0]  cola,         // Pins M3, L1, K2, J1 (Top / Break contacts; 2026-11-10 wiring)
+    output reg  [3:0]  colb,         // Pins L3, N3, M1, L2 (Bottom / Make contacts; 2026-11-10 wiring)
     input  wire [7:0]  row,          // Pins A16, K3, C15, H1, A15, B15, A14, J3 (Shared Sense lines)
     
     // Outputs
@@ -26,7 +26,27 @@ module nollama_top #(
     output wire        amp_shutdown_n // JA4 (L18): high = amplifier on
 );
 
-    wire reset = reset_btn;
+    // Reset synchronizer: BTN0 asserts reset at once (asynchronously) but
+    // releases it on a clock edge, two flops after the button lets go, so
+    // every flop leaves reset on the same cycle.  The XDC sets a false path
+    // from reset_btn; rst_sync is the only logic it reaches directly.
+    (* ASYNC_REG = "TRUE" *) reg [1:0] rst_sync = 2'b11;
+    always @(posedge clk or posedge reset_btn) begin
+        if (reset_btn) rst_sync <= 2'b11;
+        else           rst_sync <= {rst_sync[0], 1'b0};
+    end
+    wire reset = rst_sync[1];
+
+    // Input synchronizers: the key rows come straight from mechanical
+    // contacts, asynchronous to clk.  Two flops make sure every key flop
+    // sees the same, settled value of each row bit.  (wave_btn has its own
+    // synchronizer in section 3b.)  The two clocks of delay are far shorter
+    // than the 3200-clock scan phase the rows are sampled at the end of.
+    (* ASYNC_REG = "TRUE" *) reg [7:0] row_s1, row_s2;
+    always @(posedge clk) begin
+        row_s1 <= row;
+        row_s2 <= row_s1;
+    end
 
     // =========================================================================
     // 0. HEARTBEAT (clock-frequency check)
@@ -95,13 +115,21 @@ module nollama_top #(
     wire [1:0] active_col = scan_phase[2:1];
     wire       is_colb    = scan_phase[0];
 
-    always @(*) begin
-        cola = 4'b0000;
-        colb = 4'b0000;
-        if (!is_colb)
-            cola[active_col] = 1'b1;
-        else
-            colb[active_col] = 1'b1;
+    // Column outputs are registered, so they change cleanly on a clock
+    // edge.  A combinational decoder could glitch the wrong column high on
+    // the ribbon while scan_phase changes (e.g. 011 -> 100).  They follow
+    // scan_phase one clock late, which the 3200-clock phase easily absorbs.
+    // Inactive columns are driven low: every K-25M contact has a series
+    // diode (column -> switch -> diode -> row, K25M.pdf), so a held key
+    // can't connect a high column to a low one.
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            cola <= 4'b0001;            // scan_phase 0 drives cola[0]
+            colb <= 4'b0000;
+        end else begin
+            cola <= is_colb ? 4'b0000 : (4'b0001 << active_col);
+            colb <= is_colb ? (4'b0001 << active_col) : 4'b0000;
+        end
     end
 
     always @(posedge clk or posedge reset) begin
@@ -134,6 +162,13 @@ module nollama_top #(
 
     reg [31:0] note_on_pending;
     reg [31:0] note_off_pending;
+    // Which of a key's pending events happened last: 1 = Note On.  When a key
+    // has both pending (released and struck again while the FIFO was full),
+    // the FIFO sends the other one first, so the PC ends in the key's real state.
+    reg [31:0] last_was_on;
+    // Top contact read open on the previous scan while in S_DOWN: one open
+    // read is treated as bounce, two in a row return the key to S_IDLE.
+    reg [31:0] top_miss;
     reg [7:0]  top_sample;
 
     // Registers to capture the most recent key strike for debugging
@@ -230,6 +265,8 @@ module nollama_top #(
             top_sample           <= 8'd0;
             note_on_pending      <= 32'd0;
             note_off_pending     <= 32'd0;
+            last_was_on          <= 32'd0;
+            top_miss             <= 32'd0;
             activity_led         <= 1'b0;
             last_struck_key      <= 5'd0;
             last_struck_velocity <= 7'd0;
@@ -250,10 +287,20 @@ module nollama_top #(
                 end
             end
 
-            // Matrix Scan Evaluation
+            // Clear the pending bit of the event just written to the FIFO.
+            // This comes before the scan below, so if the same key gets a new
+            // event on this clock, the scan's assignment wins and it isn't lost.
+            if (fifo_wr_en) begin
+                if (fifo_is_note_on)
+                    note_on_pending[fifo_serviced_key]  <= 1'b0;
+                else
+                    note_off_pending[fifo_serviced_key] <= 1'b0;
+            end
+
+            // Matrix Scan Evaluation (row_s2: synchronized rows)
             if (scan_timer == SCAN_MAX) begin
                 if (!is_colb) begin
-                    top_sample <= row;
+                    top_sample <= row_s2;
                 end else begin
                     for (r = 0; r < 8; r = r + 1) begin
                         if (scan_key[r] < 25) begin
@@ -262,19 +309,29 @@ module nollama_top #(
                                     if (top_sample[r]) begin
                                         key_state[scan_key[r]] <= S_DOWN;
                                         key_timer[scan_key[r]] <= 12'd0;
+                                        top_miss[scan_key[r]]  <= 1'b0;
                                     end
                                 end
 
+                                // key_timer keeps counting through a one-scan
+                                // top-contact bounce, so velocity is timed from
+                                // the first closure, not the last bounce
                                 S_DOWN: begin
-                                    if (row[r]) begin
+                                    if (row_s2[r]) begin
                                         key_velocity[scan_key[r]]    <= calc_velocity(key_timer[scan_key[r]]);
                                         last_struck_key          <= scan_key[r];
                                         last_struck_velocity     <= calc_velocity(key_timer[scan_key[r]]);
                                         note_on_pending[scan_key[r]] <= 1'b1;
+                                        last_was_on[scan_key[r]]     <= 1'b1;
                                         key_state[scan_key[r]]       <= S_BOTTOM_DEB;
                                         deb_timer[scan_key[r]]       <= 8'd150;
                                     end else if (!top_sample[r]) begin
-                                        key_state[scan_key[r]] <= S_IDLE;
+                                        if (top_miss[scan_key[r]])
+                                            key_state[scan_key[r]] <= S_IDLE;   // open two scans in a row
+                                        else
+                                            top_miss[scan_key[r]]  <= 1'b1;     // maybe bounce: look again
+                                    end else begin
+                                        top_miss[scan_key[r]] <= 1'b0;
                                     end
                                 end
 
@@ -284,7 +341,7 @@ module nollama_top #(
                                 end
 
                                 S_HELD: begin
-                                    if (!row[r]) begin
+                                    if (!row_s2[r]) begin
                                         key_state[scan_key[r]] <= S_RELEASE;
                                     end
                                 end
@@ -292,8 +349,9 @@ module nollama_top #(
                                 S_RELEASE: begin
                                     if (!top_sample[r]) begin
                                         note_off_pending[scan_key[r]] <= 1'b1;
+                                        last_was_on[scan_key[r]]      <= 1'b0;
                                         key_state[scan_key[r]]        <= S_IDLE;
-                                    end else if (row[r]) begin
+                                    end else if (row_s2[r]) begin
                                         key_state[scan_key[r]] <= S_HELD;
                                     end
                                 end
@@ -318,13 +376,6 @@ module nollama_top #(
                             (key_state[22] != S_IDLE) || (key_state[23] != S_IDLE) ||
                             (key_state[24] != S_IDLE);
 
-            // Clear pending bits
-            if (fifo_wr_en) begin
-                if (fifo_is_note_on)
-                    note_on_pending[fifo_serviced_key]  <= 1'b0;
-                else
-                    note_off_pending[fifo_serviced_key] <= 1'b0;
-            end
         end
     end
 
@@ -359,7 +410,7 @@ module nollama_top #(
     localparam BTN_CLKS = CLK_HZ / 100;
     localparam BTN_W    = $clog2(BTN_CLKS);
     reg [BTN_W-1:0] btn_timer;
-    reg [1:0]       btn_sync;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] btn_sync;   // synchronizer for wave_btn
     reg             btn_prev;
     reg [1:0]       wave_sel;
 
@@ -384,8 +435,13 @@ module nollama_top #(
 
     wire signed [15:0] synth_sample;
 
+    // Clocks per audio sample.  The pitch and pluck tables in synth_engine.v
+    // assume CLK_HZ / SYNTH_DIV = 100 MHz / 2048 = 48.828 kHz: if either
+    // changes, regenerate them with pluck_tables.py (FS at its top).
+    localparam SYNTH_DIV = 2048;
+
     synth_engine #(
-        .SAMPLE_DIV (2048),   // pitch table in synth_engine.v assumes 100 MHz / 2048
+        .SAMPLE_DIV (SYNTH_DIV),
         .MIX_SHIFT  (2)       // ~4 full-volume notes before clipping
     ) u_synth (
         .clk           (clk),
@@ -430,16 +486,23 @@ module nollama_top #(
     reg [1:0]  prog_sent;    // wave_sel it was queued for
     wire       prog_req = !prog_valid || (prog_sent != wave_sel);
 
+    // Which pending event of key q_scan to queue.  If both are pending, the
+    // older one goes first (see last_was_on), so the PC sees them in order.
+    wire       q_both  = note_on_pending[q_scan] && note_off_pending[q_scan];
+    wire       q_on    = note_on_pending[q_scan]  && !(q_both &&  last_was_on[q_scan]);
+    wire       q_off   = note_off_pending[q_scan] && !(q_both && !last_was_on[q_scan]);
+
     // FIFO memory write: no reset, so it can be distributed RAM.  An entry
     // is {is_prog, note_on, note, velocity}, or {1, 0, program, 0} for a
-    // Program Change.  Priority: Program Change, then note-on, then note-off.
+    // Program Change.  Priority: Program Change, then the key's older
+    // pending event (q_on / q_off above).
     always @(posedge clk) begin
         if (fifo_count < 16) begin
             if (prog_req)
                 fifo_mem[fifo_wr_ptr] <= {2'b10, wave_prog, 7'd0};
-            else if (note_on_pending[q_scan])
+            else if (q_on)
                 fifo_mem[fifo_wr_ptr] <= {2'b01, 7'd36 + q_scan, key_velocity[q_scan]};
-            else if (note_off_pending[q_scan])
+            else if (q_off)
                 fifo_mem[fifo_wr_ptr] <= {2'b00, 7'd36 + q_scan, 7'd0};
         end
     end
@@ -464,13 +527,13 @@ module nollama_top #(
                     fifo_count  <= fifo_count + 1'b1 - (fifo_rd_en ? 1'b1 : 1'b0);
                     prog_valid  <= 1'b1;
                     prog_sent   <= wave_sel;
-                end else if (note_on_pending[q_scan]) begin
+                end else if (q_on) begin
                     fifo_wr_ptr           <= fifo_wr_ptr + 1'b1;
                     fifo_count            <= fifo_count + 1'b1 - (fifo_rd_en ? 1'b1 : 1'b0);
                     fifo_wr_en            <= 1'b1;
                     fifo_serviced_key     <= q_scan;
                     fifo_is_note_on       <= 1'b1;
-                end else if (note_off_pending[q_scan]) begin
+                end else if (q_off) begin
                     fifo_wr_ptr           <= fifo_wr_ptr + 1'b1;
                     fifo_count            <= fifo_count + 1'b1 - (fifo_rd_en ? 1'b1 : 1'b0);
                     fifo_wr_en            <= 1'b1;
@@ -640,13 +703,14 @@ module nollama_top #(
     // Capture qualifier: use as the ILA capture condition (see 6a)
     (* mark_debug = "true" *) wire        dbg_ila_ce           = ila_ce;
 
-    // On-board synth: one strobe per audio sample (every 2048 clocks).
+    // On-board synth: one strobe per audio sample (every SYNTH_DIV clocks).
     // Capture condition dbg_synth_ce == 1 records the audio stream at 48.828 kHz.
-    reg [10:0] synth_ce_cnt = 11'd0;
-    reg        synth_ce     = 1'b0;
+    localparam SCE_W = $clog2(SYNTH_DIV);
+    reg [SCE_W-1:0] synth_ce_cnt = {SCE_W{1'b0}};
+    reg             synth_ce     = 1'b0;
     always @(posedge clk) begin
-        synth_ce_cnt <= synth_ce_cnt + 1'b1;
-        synth_ce     <= (synth_ce_cnt == 11'd0);
+        synth_ce_cnt <= (synth_ce_cnt == SYNTH_DIV - 1) ? {SCE_W{1'b0}} : synth_ce_cnt + 1'b1;
+        synth_ce     <= (synth_ce_cnt == {SCE_W{1'b0}});
     end
     (* mark_debug = "true" *) wire        dbg_synth_ce         = synth_ce;
     (* mark_debug = "true" *) wire [15:0] dbg_synth_sample     = synth_sample;

@@ -1,4 +1,9 @@
 `timescale 1ns / 1ps
+// Presses and releases A3 and A2, logs every sample to samples.txt, and checks:
+//   - A3's envelope goes IDLE -> ATTACK -> DECAY -> RELEASE -> IDLE
+//   - the mix never clips
+//   - a reset while notes sound (as from BTN0) silences every voice
+// Ends with "=== RESULT: PASS" or "=== RESULT: FAIL".
 module tb_synth;
     reg clk = 0, reset = 1;
     always #5 clk = ~clk;                 // 100 MHz
@@ -25,6 +30,30 @@ module tb_synth;
         end
     end
 
+    // Self-checks
+    integer passed = 0, failed = 0;
+    task check(input ok, input [8*56-1:0] what);
+        begin
+            if (ok) begin passed = passed + 1; $display("  PASS  %0s", what); end
+            else    begin failed = failed + 1; $display("  FAIL  %0s", what); end
+        end
+    endtask
+
+    // Record A3's (voice 21) stage changes, and count clipped samples
+    reg  [1:0] st21 [0:15];
+    integer    n_st = 0, clipped = 0, i;
+    reg  [1:0] last_st = 2'd0;
+    initial st21[0] = 2'd0;
+    always @(posedge clk) if (!reset) begin
+        if (dut.stage[21] !== last_st && n_st < 15) begin
+            n_st = n_st + 1;
+            st21[n_st] = dut.stage[21];
+        end
+        last_st = dut.stage[21];
+    end
+    always @(sample) if (sample == 16'sh7FFF || sample == -16'sh8000) clipped = clipped + 1;
+
+    reg all_idle;
     initial begin
         f = $fopen("samples.txt", "w");
         vel[21*7 +: 7] = 7'd127;
@@ -35,6 +64,31 @@ module tb_synth;
         #30_000_000 gate[21] = 0;     // 50 ms: release A3
         #20_000_000 gate[9]  = 0;     // 70 ms: release A2
         #20_000_000 wave_sel = 2; gate[21] = 1;   // 90 ms: A3 triangle
-        #20_000_000 $fclose(f); $finish;
+        #20_000_000 $fclose(f);
+
+        // 110 ms: A3 is still sounding.  Stage 0 IDLE, 1 ATTACK, 2 DECAY, 3 RELEASE.
+        check(n_st >= 4 && st21[0] == 2'd0 && st21[1] == 2'd1 && st21[2] == 2'd2 &&
+              st21[3] == 2'd3 && st21[4] == 2'd0, "A3 envelope: idle, attack, decay, release, idle");
+        check(clipped == 0, "mix never clips");
+        check(dut.level[21] != 0, "A3 sounding before reset");
+
+        // Release the key and reset, as BTN0 does: the voices must go silent
+        // at once instead of fading through release
+        gate[21] = 0;
+        #1000 reset = 1;
+        #1000 reset = 0;
+        #1_000_000;                   // 1 ms: about 49 sample passes
+        all_idle = 1;
+        for (i = 0; i < 25; i = i + 1)
+            if (dut.level[i] != 0 || dut.stage[i] != 2'd0) all_idle = 0;
+        check(all_idle, "reset silences every voice");
+        check(sample == 0, "output is silent after reset");
+        check(dut.clearing, "voice clear still running 1 ms after reset");
+        #25_000_000;                  // longer than 1023 passes (21 ms)
+        check(!dut.clearing, "voice clear finished");
+
+        $display("=== %0d passed, %0d failed", passed, failed);
+        if (failed == 0) $display("=== RESULT: PASS"); else $display("=== RESULT: FAIL");
+        $finish;
     end
 endmodule

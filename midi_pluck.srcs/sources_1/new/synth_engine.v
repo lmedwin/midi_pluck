@@ -32,9 +32,15 @@
 //   brighter noise, and the output is scaled by (vel+1)/128 as for ADSR.
 //   No envelope: the ADSR still runs, only to detect key presses.
 //
+// RESET: the FPGA's configuration starts every voice silent.  A later reset
+//   (BTN0) silences them too: for the next CLR_PASSES samples the engine
+//   writes zero level, stage IDLE and zero string samples, which empties
+//   every delay line (the longest is 746 samples), and outputs silence.
+//   Keys still held afterwards start again as fresh presses.
+//
 // PITCH TABLE: phase_inc = f * 2^24 / Fs with Fs = 100 MHz / 2048.
-//   If the clock or SAMPLE_DIV changes, the tables must be regenerated
-//   (pluck tables: pluck_tables.py in the project folder).
+//   If the clock or SAMPLE_DIV changes, the tables must be regenerated:
+//   python3 pluck_tables.py verilog prints all five (pitch and pluck).
 // =============================================================================
 module synth_engine #(
     parameter SAMPLE_DIV = 2048,  // clocks per audio sample (must be > 6*25 + 1)
@@ -219,13 +225,21 @@ module synth_engine #(
     end
 
     // ---------------------------------------------------------------------
-    // Voice sequencer: 5 steps per voice, voices 0..24, then output the mix
+    // Voice sequencer: 6 steps per voice, voices 0..24, then output the mix
     // ---------------------------------------------------------------------
     reg        busy;
     reg        out_pend;   // all voices done: output the mix next clock
     reg [4:0]  v;          // voice being processed
     reg [2:0]  step;
     reg [31:0] lfsr;       // noise for the pluck excitation
+
+    // Voice clear after a reset (see RESET above).  ran has no reset, so it
+    // tells a reset after the engine has run (BTN0) from the first one.
+    localparam CLR_PASSES = 1023;  // > 746, the longest delay line
+    reg        ran = 1'b0;
+    reg        clr_req;            // reset just ended: decide whether to clear
+    reg [9:0]  clr_cnt;            // passes of clearing still to do
+    wire       clearing = (clr_cnt != 10'd0);
 
     reg [23:0]        p_ph, p_inc, p_lvl;
     reg [1:0]         p_stage;
@@ -288,9 +302,10 @@ module synth_engine #(
     wire signed [25:0] ks_lp_prod = ($signed({p_noise[14], p_noise}) - p_lp) * $signed({1'b0, ks_bright});
 
     // Delay-line RAM: read y[n-N] in step 1, write y[n] back in step 3
+    // (zero while clearing, which empties the delay lines)
     always @(posedge clk) begin
         if (busy && step == 3'd3)
-            ks_mem[ks_addr] <= ks_y;
+            ks_mem[ks_addr] <= clearing ? 16'sd0 : ks_y;
         if (busy && step == 3'd1)
             ks_rd <= ks_mem[ks_addr];
     end
@@ -322,8 +337,8 @@ module synth_engine #(
                 mix  <= 22'sd0;
             end
         end else if (step == 3'd5) begin
-            // Step 5: add to the mix; next voice or finish
-            mix  <= mix + (p_amp2 >>> 7);
+            // Step 5: add to the mix (nothing while clearing); next voice or finish
+            mix  <= clearing ? mix : mix + (p_amp2 >>> 7);
             step <= 3'd0;
             if (v == 5'd24) begin
                 busy     <= 1'b0;
@@ -338,12 +353,29 @@ module synth_engine #(
         end
     end
 
+    // Voice-clear counter: armed on the first clock after a reset if the
+    // engine had already run, then counts down one per finished pass
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            clr_req <= 1'b1;
+            clr_cnt <= 10'd0;
+        end else if (clr_req) begin
+            clr_req <= 1'b0;
+            if (ran)
+                clr_cnt <= CLR_PASSES;
+        end else if (clearing && busy && step == 3'd5 && v == 5'd24) begin
+            clr_cnt <= clr_cnt - 1'b1;
+        end
+    end
+
     // Envelope step product; only bits 43:20 are kept (the >> 20)
     wire signed [43:0] env_prod = p_diff * $signed({1'b0, p_rate});
 
     // Datapath: pipeline registers and per-voice state.  No reset, so these
     // are plain flip-flops and distributed RAM; they only change while busy.
     always @(posedge clk) begin
+        if (busy)
+            ran <= 1'b1;
         if (busy) begin
             case (step)
             // Step 0: fetch this voice's state
@@ -437,6 +469,15 @@ module synth_engine #(
                 ks_prev[v] <= ks_rd;
                 ks_exc[v]  <= p_exc;
                 ks_lp[v]   <= p_lp;
+
+                // After a BTN0 reset: overwrite the voice with silence
+                if (clearing) begin
+                    level[v]   <= 24'd0;
+                    stage[v]   <= ST_IDLE;
+                    ks_prev[v] <= 16'sd0;
+                    ks_exc[v]  <= 10'd0;
+                    ks_lp[v]   <= 16'sd0;
+                end
             end
 
             // Step 4: velocity gain (vel+1)/128: 1 -> 1.6 %, 127 -> 100 %

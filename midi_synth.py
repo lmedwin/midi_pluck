@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 
-from midi_monitor import BAUD, format_message, open_port, parse
+from midi_monitor import BAUD, MidiParser, format_message, open_port
 
 SOUNDFONT = "/usr/share/sounds/sf2/FluidR3_GM.sf2"
 AUDIO_DRIVER = "pulseaudio"
@@ -37,19 +37,23 @@ def synth_command(msg, velocity):
     """Return the FluidSynth command for a message, or None if it isn't handled.
 
     Program Change (sent when BTN1 changes the FPGA waveform) switches the
-    instrument; FluidSynth channels are 0-based like the MIDI status byte.
+    instrument.  Every message plays on the channel in its status byte;
+    FluidSynth channels are 0-based like the MIDI status byte.
     """
     status = msg[0]
+    if status >= 0xF0:
+        return None                   # system messages: nothing to play
     kind = status & 0xF0
+    channel = status & 0x0F
     if kind == 0xC0:
-        return f"prog {status & 0x0F} {msg[1]}"
+        return f"prog {channel} {msg[1]}"
     if len(msg) != 3:
         return None
     _, note, value = msg
     if kind == 0x90 and value > 0:
-        return f"noteon 0 {note} {velocity if velocity is not None else value}"
+        return f"noteon {channel} {note} {velocity if velocity is not None else value}"
     if kind in (0x80, 0x90):
-        return f"noteoff 0 {note}"
+        return f"noteoff {channel} {note}"
     return None
 
 
@@ -82,13 +86,13 @@ def main():
 
     synth = start_synth(args.soundfont, args.program, args.audio_driver)
     print(f"Playing from {args.port} at {speed} baud. Ctrl-C to quit.", flush=True)
-    pending = []
+    parser = MidiParser()
     try:
         while True:
             data = os.read(fd, 256)
             if not data:
                 sys.exit(f"{args.port} closed")
-            messages, stray = parse(data, pending)
+            messages, stray = parser.feed(data)
             for msg in messages:
                 command = synth_command(msg, args.velocity)
                 if command:

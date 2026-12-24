@@ -79,13 +79,18 @@ set_property PACKAGE_PIN J3 [get_ports {row[7]}]
 set_property IOSTANDARD LVCMOS33 [get_ports {row[7]}]
 set_property PULLTYPE PULLDOWN [get_ports {row[7]}]
 
+## Asynchronous inputs: each goes through a two-flop synchronizer in
+## nollama_top.v (rst_sync, row_s1/row_s2, btn_sync), so no timing applies
+## from the pin to its first flop
+set_false_path -from [get_ports reset_btn]
+set_false_path -from [get_ports {row[*]}]
+set_false_path -from [get_ports wave_btn]
+
 
 
 ## ILA must run on a free-running clock. For the decimated window (25 us/sample -> 8192 samples = ~204.8 ms;
 ## see ILA_RATE_HZ in nollama_top.v) set Capture Mode = BASIC with capture condition dbg_ila_ce == 1.
 
-
-#set_property C_CLK_INPUT_FREQ_HZ 300000000 [get_debug_cores dbg_hub]
 
 create_debug_core u_ila_0 ila
 set_property ALL_PROBE_SAME_MU true [get_debug_cores u_ila_0]
@@ -177,7 +182,7 @@ create_debug_port u_ila_0 probe
 set_property PROBE_TYPE DATA_AND_TRIGGER [get_debug_ports u_ila_0/probe19]
 set_property port_width 1 [get_debug_ports u_ila_0/probe19]
 connect_debug_port u_ila_0/probe19 [get_nets [list dbg_synth_ce]]
-set_property C_CLK_INPUT_FREQ_HZ 300000000 [get_debug_cores dbg_hub]
+set_property C_CLK_INPUT_FREQ_HZ 100000000 [get_debug_cores dbg_hub]
 set_property C_ENABLE_CLK_DIVIDER false [get_debug_cores dbg_hub]
 set_property C_USER_SCAN_CHAIN 1 [get_debug_cores dbg_hub]
 connect_debug_port dbg_hub/clk [get_nets clk_IBUF_BUFG]

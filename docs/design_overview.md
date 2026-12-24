@@ -33,7 +33,7 @@ All 25 keys play through the PC synth since the column leads were rewired on 202
 | PC monitor and synth | Working | All notes play with no extra flags, louder for harder strikes |
 | On-board synth | Passes simulation | Runs on the board: an ILA capture of A2 measured 110.0 Hz with the expected attack and decay. Was heard. |
 | ILA | Working at 100 MHz | Arms, triggers and uploads 8,192 samples on the 2026-11-10 build |
-| Timing | Met at 100 MHz | Worst setup slack 1.725 ns against the 10 ns constraint, in a standalone build without the ILA |
+| Timing | Met at 100 MHz | 2026-12-24 build, with the ILA: worst setup slack 0.170 ns (inside the ILA's trigger logic) and 0.634 ns in the design's own logic; worst hold slack 0.024 ns. Reset recovery 0.634 ns, removal 1.892 ns. Reports: `midi_pluck.runs/impl_1/*_asyncreg.rpt` |
 
 ## How to play it
 
@@ -56,7 +56,7 @@ Tips:
 - **No sound?** `midi_monitor.py` only prints notes; it makes no sound. Only one program can hold `/dev/ttyUSB1`, so stop the monitor with Ctrl-C before starting `midi_synth.py`.
 - **First time on a new PC:** `midi_synth.py` needs FluidSynth and a General MIDI soundfont: `sudo apt install fluidsynth fluid-soundfont-gm`.
 - **Other sounds:** `--program N` picks a General MIDI instrument; `--velocity N` forces a fixed loudness.
-- **Reset:** BTN0 resets the scanner and synth without reprogramming.
+- **Reset:** BTN0 resets the scanner and synth without reprogramming. Notes that are sounding stop at once: for the next 21 ms the synth writes silence into every voice and string, and keys still held afterwards start again as new presses.
 - **On-board sound:** BTN1 steps the on-board synth through saw, square, triangle and pluck (a plucked string); after a reset, three presses select pluck. It comes out of the audio jack on the Pmod AMP2 in header JA (see Audio output). An ILA capture of `dbg_synth_sample` can be saved as CSV and turned into a WAV file.
 
 ## Architecture
@@ -118,7 +118,7 @@ A Digilent Pmod AMP2 in the top row of JA is what this board uses, with the filt
 
 ## nollama\_top.v
 
-The module has one clock domain and an active-high asynchronous reset from `reset_btn`. Its timing constants all derive from the `CLK_HZ` parameter, so a clock change needs only that parameter and the XDC period.
+The module has one clock domain. `reset_btn` passes through a two-flop reset synchronizer (`rst_sync`): pressing BTN0 asserts reset at once, and releasing it ends reset on a clock edge two cycles later, so every flop leaves reset on the same cycle. The key rows also pass through two flops (`row_s1`, `row_s2`) before any key logic sees them, and the XDC sets false paths from `reset_btn`, `row` and `wave_btn`. All three synchronizers (`rst_sync`, `row_s1`/`row_s2` and `btn_sync`) carry `ASYNC_REG`, so Vivado places each pair of flops together, and `report_cdc` lists them as safe. Its timing constants all derive from the `CLK_HZ` parameter, so a clock change needs only that parameter and the XDC period.
 
 | Constant | Formula | At 100 MHz | Sets |
 | --- | --- | --- | --- |
@@ -131,7 +131,7 @@ The module has one clock domain and an active-high asynchronous reset from `rese
 
 ### Column scanner
 
-A 3-bit `scan_phase` drives one column line high at a time: `cola[0]`, `colb[0]`, `cola[1]`, and so on. The full cycle is 8 phases, or 256 us. At the end of each COLA phase the rows are saved in `top_sample`. At the end of each COLB phase the live rows and `top_sample` update the 8 keys in that column.
+A 3-bit `scan_phase` drives one column line high at a time: `cola[0]`, `colb[0]`, `cola[1]`, and so on. The column outputs are registered, so they switch cleanly one clock after the phase changes instead of glitching through a decoder. Inactive columns are driven low. That is safe because the K-25M has a diode in series with every contact (D1 to D50 in `K25M.pdf` in the deanm1278/Roland-K-25M repository), wired column → switch → diode → row, so current only flows from the driven column into a row: a held key can't connect a high column to a low one, and several held keys can't create ghost notes. The full cycle is 8 phases, or 256 us. At the end of each COLA phase the synchronized rows are saved in `top_sample`. At the end of each COLB phase the live rows and `top_sample` update the 8 keys in that column.
 
 A key's index is `column x 8 + row`, and its MIDI note is `36 + index`. Indexes 25 to 31 are unused, so column 3 has only one key, C4.
 
@@ -139,7 +139,7 @@ A row gets the whole phase to settle, because it is sampled on the phase's last 
 
 ### Key state machine
 
-Each key has its own state, a 12-bit `key_timer`, an 8-bit `deb_timer` and a stored velocity. The timer counts 100 us ticks while the key is in `S_DOWN`, from the top contact closing to the bottom contact closing. The 150-tick debounce in `S_BOTTOM_DEB` holds the key for 15 ms after Note On.
+Each key has its own state, a 12-bit `key_timer`, an 8-bit `deb_timer` and a stored velocity. The timer counts 100 us ticks while the key is in `S_DOWN`, from the top contact closing to the bottom contact closing. The 150-tick debounce in `S_BOTTOM_DEB` holds the key for 15 ms after Note On. In `S_DOWN`, a top contact read open on one scan is treated as bounce (`top_miss`); only two open reads in a row return the key to `S_IDLE`. The timer keeps running through the bounce, so velocity is timed from the first closure.
 
 ![Per-key state machine, 5 states](images/key_state_machine.png)
 
@@ -153,7 +153,7 @@ Each key has its own state, a 12-bit `key_timer`, an 8-bit `deb_timer` and a sto
 | 2.1 ms to 396.7 ms | 21 to 3967 | The curve, 126 down to 2 |
 | 396.8 ms or more | 3968 to 4095 | 1 |
 
-The timer counts 100 us ticks and stops at 4095 (409.5 ms). Rather than a 4096-entry table, `vel_index` turns the tick count into a 144-entry log-spaced index, exact below 3.2 ms and then 16 steps per doubling, and a case table gives the velocity. `velocity_curve.py` in the project folder generates and checks the table: velocity only falls as the time grows, by at most 2 per tick, and an xsim run of the Verilog matched it at all 4096 tick values. Velocity never reaches 0, because a Note On with velocity 0 means Note Off.
+The timer counts 100 us ticks and stops at 4095 (409.5 ms). Rather than a 4096-entry table, `vel_index` turns the tick count into a 144-entry log-spaced index, exact below 3.2 ms and then 16 steps per doubling, and a case table gives the velocity. `velocity_curve.py` in the project folder generates and checks the table: `--check` compares it with `nollama_top.v` and confirms that, over all 4096 tick values, velocity only falls as the time grows, by at most 2 per tick. An xsim run of the Verilog matched the table at all 4096 tick values. Velocity never reaches 0, because a Note On with velocity 0 means Note Off.
 
 How loud a note plays follows from its velocity. The on-board synth scales each voice by (velocity + 1) / 128, so the table gives its exact amplitude. On the PC, FluidSynth also plays harder strikes louder, but its curve comes from the soundfont, so it isn't listed here.
 
@@ -179,7 +179,7 @@ On the on-board synth, each doubling of the travel time lowers the level by roug
 
 ### MIDI FIFO
 
-Note events set bits in `note_on_pending` and `note_off_pending`. A scanner, `q_scan`, visits keys 0 to 24 in turn and moves each pending event into a 16-entry FIFO. Each 15-bit entry holds a note-on flag, the note and the velocity. A write pulses `fifo_wr_en`, which clears the pending bit.
+Note events set bits in `note_on_pending` and `note_off_pending`. A scanner, `q_scan`, visits keys 0 to 24 in turn and moves each pending event into a 16-entry FIFO. Each 16-bit entry holds a Program Change flag, a note-on flag, the note (or program) and the velocity. A write pulses `fifo_wr_en`, which clears the pending bit. If a key is released and struck again while the FIFO is full, it has both events pending; `last_was_on` records which came last, and the older one is queued first, so the PC ends in the key's real state.
 
 The FIFO decouples the fast key logic from the slow UART. At 960 us per message, a full FIFO of 16 messages takes about 15.4 ms to send. If it fills, events wait in the pending flags instead of being lost.
 
@@ -227,7 +227,7 @@ After voice 24 the mix is divided by 4 (`MIX_SHIFT = 2`), clipped to 16 bits and
 
 ### Pitch
 
-Each voice has a 24-bit phase accumulator, stepped by f × 2^24 / Fs every sample. The steps come from a table for notes 36 to 60, 65.41 Hz to 261.63 Hz, in equal temperament at A4 = 440 Hz. The table assumes 100 MHz / 2,048, so a change to the clock or `SAMPLE_DIV` needs a new table.
+Each voice has a 24-bit phase accumulator, stepped by f × 2^24 / Fs every sample. The steps come from a table for notes 36 to 60, 65.41 Hz to 261.63 Hz, in equal temperament at A4 = 440 Hz. The table assumes 100 MHz / 2,048 (`SYNTH_DIV` in `nollama_top.v`), so a change to the clock or `SYNTH_DIV` needs a new table: `python3 pluck_tables.py verilog` prints it along with the pluck tables.
 
 ### Waveforms
 
@@ -279,7 +279,7 @@ The 2-point average makes the loop N + 0.5 samples long. It also dulls the tone 
 | A3, 220.00 Hz | 221 | 2.2 s | +3.5 cents |
 | C4, 261.63 Hz | 186 | 2.0 s | +1.2 cents |
 
-`pluck_tables.py` in the project folder generates the four per-note tables in `synth_engine.v` (`ks_len`, `ks_base`, `ks_ghold` and `ks_grel`) and models the voice with the same integer arithmetic. `python3 pluck_tables.py` prints all 25 notes; `python3 pluck_tables.py wav pluck_demo.wav` writes an 18-second demo, with single notes, three velocities, a chord and repeated notes, to hear on the PC without the board.
+`pluck_tables.py` in the project folder generates the four per-note tables in `synth_engine.v` (`ks_len`, `ks_base`, `ks_ghold` and `ks_grel`), plus the `phase_inc` pitch table, and models the voice with the same integer arithmetic. `python3 pluck_tables.py` prints all 25 notes; `python3 pluck_tables.py wav pluck_demo.wav` writes an 18-second demo, with single notes, three velocities, a chord and repeated notes, to hear on the PC without the board. `python3 pluck_tables.py compare pluck_sim.txt` checks a tb\_pluck run against the model sample by sample.
 
 #### Switching to pluck
 
@@ -320,7 +320,7 @@ A first-order sigma-delta modulator updates every 4 clocks, at 25 MHz. Its densi
 
 ### Verification
 
-`midi_pluck.srcs/sim_1/new/tb_synth_engine.v` presses and releases A3 and A2 and logs every sample; it isn't added to the project. In xsim, A3 measured 219.95 Hz as a sawtooth and 220.00 Hz as a triangle, against 220.00 Hz. The envelope went through attack, decay to the sustain level, release and idle, and nothing clipped. The square wave and BTN1 weren't simulated. For pluck mode, tb\_pluck.v (in midi\_pluck.srcs/sim\_1/new) strikes C2, A2, C3 and C4 at velocities 127, 40, 1 and 90, releases them, and strikes A2 again while it still rings. All 14,000 samples (287 ms) match pluck\_tables.py exactly, and adding pluck mode left every ADSR sample unchanged.
+`midi_pluck.srcs/sim_1/new/tb_synth_engine.v` presses and releases A3 and A2 and logs every sample; it isn't added to the project. In xsim, A3 measured 219.95 Hz as a sawtooth and 220.00 Hz as a triangle, against 220.00 Hz. The testbench checks that the envelope goes through attack, decay to the sustain level, release and idle, that nothing clips, and that a reset silences every voice; it ends with `=== RESULT: PASS`. The square wave and BTN1 weren't simulated. For pluck mode, tb\_pluck.v (in midi\_pluck.srcs/sim\_1/new) strikes C2, A2, C3 and C4 at velocities 127, 40, 1 and 90, releases them, and strikes A2 again while it still rings. All 14,000 samples (287 ms) match pluck\_tables.py exactly, and adding pluck mode left every ADSR sample unchanged. To repeat the check, run tb\_pluck, then `python3 pluck_tables.py compare pluck_sim.txt` in the simulation folder (with the script's path); it exits with an error at the first mismatch.
 
 ## nollama\_top.xdc
 
@@ -363,15 +363,15 @@ The column leads were rewired on 2026-11-10 and the XDC changed to match, which 
 | Setting | Value |
 | --- | --- |
 | ILA clock | `clk_IBUF_BUFG`, free running |
-| Depth | 1,024 samples, or 25.6 ms at 25 us per sample |
+| Depth | 8,192 samples, or 204.8 ms at 25 us per sample |
 | Storage qualification | Enabled; capture condition `dbg_ila_ce == 1` |
 | Advanced trigger | Enabled |
-| Probes | 17 (`probe0` to `probe16`) |
+| Probes | 20 (`probe0` to `probe19`) |
 | Debug hub clock | `clk_IBUF_BUFG`, divider off |
 
 The probes cover the column and row lines, `top_sample`, the scan phase and active column, key 0's state and timer, the last struck key and velocity, the FIFO count and write events, the transmitter state, `midi_tx`, the activity LED and `ila_ce`. Three synth probes were added on 2026-11-10: dbg\_synth\_ce (one pulse per audio sample), dbg\_synth\_sample (the 16-bit mix) and dbg\_wave\_sel. With capture condition dbg\_synth\_ce == 1 the ILA records the audio at 48.828 kHz; with dbg\_ila\_ce == 1 it records at 40 kHz. Either way the samples can be saved as CSV and turned into a WAV file to listen to without a filter.
 
-The debug hub's `C_CLK_INPUT_FREQ_HZ` is now 100 MHz, and the old 300 MHz line is commented out. On the 2026-11-10 build that setting raised critical warning `Common 17-55`, because the XDC runs it before the debug hub exists, so it may not take effect.
+The debug hub's `C_CLK_INPUT_FREQ_HZ` is 100 MHz, matching the clock; the old 300 MHz setting has been removed. On the 2026-11-10 build that setting raised critical warning `Common 17-55`, because the XDC runs it before the debug hub exists, so it may not take effect.
 
 ## Bringing up the column leads
 
@@ -587,9 +587,8 @@ The wiring and clock problems are fixed. What remains is hearing the on-board sy
 | --- | --- | --- |
 | On-board audio hasn't been heard | xsim and an on-board ILA capture confirm pitch and envelope; a scope on the Pmod AMP2's audio jack shows all four waveforms | Listen through headphones or an amplifier on the AMP2's jack |
 | Debug hub frequency may not take effect | The XDC's `C_CLK_INPUT_FREQ_HZ` line still raises Common 17-55, but the ILA works at 100 MHz anyway | Check it in the implemented design, or set it through the debug setup wizard |
+| `dbg_row` reads the raw pins | `report_cdc` lists 40 critical endpoints, all from `row` into the ILA, because the probe samples the pins before the synchronizer. It only affects ILA captures (one sample may show a row bit a clock early or late), never the key logic | Leave it, or probe `row_s2` for a clean report (2 clocks behind the pins) |
 | Pmod AMP2 gain level unconfirmed | `amp_gain` is tied to 0, but which level gives the lower gain wasn't checked | Read the AMP2 manual before using one |
-| The Verilog header comment is out of date | The `cola` and `colb` port comments still list the original pins, not the 2026-11-10 wiring. | Update the comment. |
-| Row inputs have no synchronizers | `row` goes straight into the key state machines from the external contacts. | Add two-stage synchronizers. |
 
 ### The clock is 100 MHz
 
@@ -599,6 +598,7 @@ L17 runs at 100 MHz, measured on 2026-11-10 with the heartbeat LED. `CLK_HZ = 10
 
 | Date | Event | Result |
 | --- | --- | --- |
+| 2026-12-24 | Code-review fixes: reset and row synchronizers with XDC false paths, registered column outputs, Note On/Off kept in order through a FIFO backlog, top-contact bounce no longer restarts the velocity timer, BTN0 silences the synth voices, debug hub set to 100 MHz, `SYNTH_DIV` constant; self-checking tb\_synth, stronger tb\_nollama\_top, `pluck_tables.py compare`, curve checks in `velocity_curve.py`, MIDI parser handles running status, real-time and SysEx | xsim: tb\_nollama\_top (55 checks) and tb\_synth pass, tb\_pluck matches the model on all 14,000 samples and ADSR samples are unchanged. `ASYNC_REG` added to the synchronizers after a CDC report. Synthesized and implemented: no critical warnings, timing met (0.170 ns slack, on an ILA path). Bitstream in `midi_pluck.runs/impl_1`; not yet run on the board |
 | 2026-11-13 | Pluck bitstream written to the configuration flash (`nollama_top.bin`, Micron N25Q032A) | Erase, program and verify passed; the FPGA rebooted from flash with DONE high and the ILA core present |
 | 2026-11-13 | Pluck waveform added: a Karplus-Strong plucked string as `wave_sel` 3, so BTN1 now cycles four waveforms; `pluck_tables.py` generates its tables and models it | xsim matches the model on all 14,000 samples; ADSR output and MIDI bytes unchanged. No new warnings; timing met (0.18 ns slack); board programmed. Not yet heard on the board |
 | 2026-11-11 | Remaining synthesis and constraint warnings fixed: synth sequencer split into a reset control block and a no-reset datapath, FIFO memory and UART packet bytes written from no-reset blocks, only the used bits of the envelope product kept, dbg\_hub clock setting moved after the hub is created | No 8-7137, 8-4767 or 8-3936 warnings and no critical warnings; voice tables and FIFO now in distributed RAM. synth\_engine output identical in xsim; a top-level testbench sends the same MIDI bytes as before. Timing met (0.17 ns slack); board programmed |
