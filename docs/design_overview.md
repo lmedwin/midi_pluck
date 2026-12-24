@@ -375,55 +375,7 @@ The column leads were rewired on 2026-11-10 and the XDC changed to match, which 
 
 The probes cover the column and row lines, `top_sample`, the scan phase and active column, key 0's state and timer, the last struck key and velocity, the FIFO count and write events, the transmitter state, `midi_tx`, the activity LED and `ila_ce`. Three synth probes were added on 2026-11-10: dbg\_synth\_ce (one pulse per audio sample), dbg\_synth\_sample (the 16-bit mix) and dbg\_wave\_sel. With capture condition dbg\_synth\_ce == 1 the ILA records the audio at 48.828 kHz; with dbg\_ila\_ce == 1 it records at 40 kHz. Either way the samples can be saved as CSV and turned into a WAV file to listen to without a filter.
 
-The debug hub's `C_CLK_INPUT_FREQ_HZ` is 100 MHz, matching the clock; the old 300 MHz setting has been removed. On the 2026-11-10 build that setting raised critical warning `Common 17-55`, because the XDC runs it before the debug hub exists, so it may not take effect.
-
-## Bringing up the column leads
-
-The leads were rewired on 2026-11-10, and all 25 keys now play. This procedure is kept for reference if a lead fails again.
-
-Fix the six dead leads as three pairs, not one at a time, because a note needs both leads of its column. Use the activity LED and a meter to judge each lead on its own. The fault results below come from simulating column 1 with each fault in place.
-
-| Column | COLA pin (top contact) | COLB pin (bottom contact) | Test key (row 0) |
-| --- | --- | --- | --- |
-| 1 | Cmod 12 | Cmod 11 | G#2 |
-| 2 | Cmod 13 | Cmod 14 | E3 |
-| 3 | Cmod 17 | Cmod 18 | C4 |
-
-The test keys all use row 0, which C2 already proves. Turn the power off before moving a lead, and keep meter probes from bridging neighbouring pins.
-
-### Step 1: Measure at the Cmod header
-
-Each column line is high 12.5% of the time, so a DC meter reads about 0.41 V on a healthy line, not 3.3 V. This holds whatever the clock frequency is.
-
-1. Put the black probe on GND. Cmod pin 25 is GND, and pin 24 is 5 V USB power, so confirm both on the board first.
-2. Measure pins 1 and 2 as a reference, since those leads work.
-3. Measure pins 11, 12, 13, 14, 17 and 18. Each should match the reference.
-
-A pin that reads about 0 V points to the FPGA or board, not the lead.
-
-### Step 2: Measure at the keyboard end
-
-Repeat the measurement at the keyboard end of each lead. About 0.41 V means the lead is intact to that point. About 0 V means the break is in that lead or its connector.
-
-Also check the header count. Pins 15 and 16 exist physically but aren't used, so leads placed on 11 to 16 in a row would put the last two in the wrong place.
-
-### Step 3: Test one column pair at a time
-
-Work through columns 1, 2 and 3. Press and hold the column's test key and compare the results:
-
-| Activity LED while held | MIDI result | Meaning | Action |
-| --- | --- | --- | --- |
-| Off | Nothing | COLA isn't reaching the top contact | Fix COLA first |
-| On | Nothing | COLA is good; COLB isn't reaching the bottom contact | Keep COLA, move only COLB |
-| On | Correct note, always velocity 127 | COLA and COLB are swapped | Swap the pair |
-| On | Wrong note | The pair is on another column's contacts | Move the pair |
-| On | Correct note, varying or stuck at 1 | The pair is correct | Go to the next column |
-
-Once a pair works, leave it alone. Moving leads is faster than editing the XDC, which needs a rebuild each time.
-
-### Step 4: Check rows 6 and 7
-
-Once a column plays, test its row 6 and row 7 keys: D3 and D#3 on column 1. If those stay silent while the column's other keys play, check the leads on Cmod pins 9 and 10.
+The debug hub's `C_CLK_INPUT_FREQ_HZ` is 100 MHz, matching the clock; the old 300 MHz setting has been removed. On the 2026-11-10 build that setting raised critical warning `Common 17-55`; the 2026-12-24 build raises no such warning, and the implemented debug hub reads 100 MHz.
 
 ## Build and debug workflow
 
